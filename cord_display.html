@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LoRa Live Telemetry Tracker</title>
+
+  <!-- Leaflet 1.9.4 CSS -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+    body { display: flex; flex-direction: column; height: 100vh; background: #111; color: #eee; }
+
+    /* Top control bar */
+    #topbar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+      padding: 10px 14px; background: #1e1e1e; border-bottom: 1px solid #333;
+      z-index: 1000;
+    }
+    button, select {
+      padding: 6px 12px; border-radius: 6px; border: 1px solid #444;
+      background: #2b2b2b; color: #fff; cursor: pointer; font-size: 14px;
+    }
+    button:hover { background: #3a3a3a; }
+    #connectBtn { background: #2563eb; border-color: #2563eb; font-weight: 600; }
+    #connectBtn:hover { background: #1d4ed8; }
+    #status { margin-left: auto; font-size: 13px; color: #aaa; }
+
+    /* Map container */
+    #map { flex: 1; width: 100%; }
+
+    /* Floating telemetry HUD */
+    #hud {
+      position: fixed; bottom: 16px; left: 16px; z-index: 1000;
+      background: rgba(20, 20, 20, 0.88); backdrop-filter: blur(6px);
+      padding: 12px 16px; border-radius: 10px; border: 1px solid #333;
+      font-size: 13px; line-height: 1.6; min-width: 240px;
+      font-variant-numeric: tabular-nums;
+    }
+    #hud b { color: #93c5fd; }
+
+    /* Custom rotating heading arrow */
+    .heading-arrow {
+      width: 28px; height: 28px;
+      display: flex; align-items: center; justify-content: center;
+      transition: transform 0.2s linear;
+    }
+  </style>
+</head>
+<body>
+
+  <div id="topbar">
+    <button id="connectBtn">Connect Heltec (USB)</button>
+    <select id="baudSelect" title="Heltec Serial Baud Rate">
+      <option value="115200" selected>115200 baud</option>
+      <option value="9600">9600 baud</option>
+    </select>
+    <button id="clearBtn">Clear Trail</button>
+    <button id="simBtn">Simulate Packet</button>
+    <span id="status">Disconnected</span>
+  </div>
+
+  <div id="map"></div>
+
+  <div id="hud">
+    <div><b>Packet:</b> <span id="seq">--</span></div>
+    <div><b>Coords:</b> <span id="coords">Waiting for fix...</span></div>
+    <div><b>Alt / Sats:</b> <span id="gnss">--</span></div>
+    <div><b>Heading:</b> <span id="yaw">--</span></div>
+    <div><b>Pitch / Roll:</b> <span id="pr">--</span></div>
+    <div><b>IMU Cal:</b> <span id="cal">--</span></div>
+  </div>
+
+  <!-- Leaflet 1.9.4 JS -->
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+  <script>
+    // 1. Initialize Leaflet map
+    const map = L.map('map').setView([42.39, -72.52], 14); // Default center
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap contributors'
+    }).addTo(map);
+
+    // Custom SVG arrow marker that rotates with IMU yaw
+    const arrowIcon = L.divIcon({
+      className: '',
+      html: `<div class="heading-arrow" id="arrowSvg">
+               <svg viewBox="0 0 24 24" width="28" height="28">
+                 <polygon points="12,2 21,21 12,16 3,21" fill="#2563eb" stroke="#ffffff" stroke-width="2"/>
+               </svg>
+             </div>`,
+      iconSize: [28, 28],
+      iconAnchor: [14, 14]
+    });
+
+    let marker = null;
+    const trailCoords = [];
+    const trail = L.polyline(trailCoords, { color: '#3b82f6', weight: 3 }).addTo(map);
+    let firstFix = true;
+
+    // 2. Parse a line containing:
+    //    TEL <seq> <yaw> <pitch> <roll> <acc> <lat> <lon> <alt> <sats> <fix>
+    function handleLine(line) {
+      const idx = line.indexOf('TEL ');
+      if (idx === -1) return;
+
+      const parts = line.slice(idx).trim().split(/\s+/);
+      if (parts.length < 11) return;
+
+      const seq   = parseInt(parts[1], 10);
+      const yaw   = parseInt(parts[2], 10) / 10.0;
+      const pitch = parseInt(parts[3], 10) / 10.0;
+      const roll  = parseInt(parts[4], 10) / 10.0;
+      const acc   = parseInt(parts[5], 10);
+      const lat   = parseInt(parts[6], 10) / 1e6;
+      const lon   = parseInt(parts[7], 10) / 1e6;
+      const alt   = parseInt(parts[8], 10);
+      const sats  = parseInt(parts[9], 10);
+      const fix   = parseInt(parts[10], 10);
+
+      // Update HUD
+      document.getElementById('seq').textContent = `#${seq}`;
+      document.getElementById('yaw').textContent = `${yaw.toFixed(1)}°`;
+      document.getElementById('pr').textContent  = `${pitch.toFixed(1)}° / ${roll.toFixed(1)}°`;
+      document.getElementById('cal').textContent = acc >= 0 ? `${acc}/3` : 'No IMU / Stale';
+      document.getElementById('gnss').textContent = `${alt} m | ${sats} sats (fix ${fix})`;
+
+      if (fix > 0 && (lat !== 0 || lon !== 0)) {
+        document.getElementById('coords').textContent = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+
+        if (!marker) {
+          marker = L.marker([lat, lon], { icon: arrowIcon }).addTo(map);
+        } else {
+          marker.setLatLng([lat, lon]);
+        }
+
+        // Rotate arrow to match yaw
+        const arrowEl = document.getElementById('arrowSvg');
+        if (arrowEl) arrowEl.style.transform = `rotate(${yaw}deg)`;
+
+        trailCoords.push([lat, lon]);
+        trail.setLatLngs(trailCoords);
+
+        if (firstFix) {
+          map.setView([lat, lon], 17);
+          firstFix = false;
+        } else {
+          map.panTo([lat, lon]);
+        }
+      } else {
+        document.getElementById('coords').textContent = 'No GPS fix yet';
+      }
+    }
+
+    // 3. Web Serial API connection (Chrome / Edge / Opera)
+    let port, reader;
+    document.getElementById('connectBtn').addEventListener('click', async () => {
+      if (!('serial' in navigator)) {
+        alert('Web Serial API not supported in this browser. Use Chrome or Edge.');
+        return;
+      }
+      try {
+        port = await navigator.serial.requestPort();
+        const baudRate = parseInt(document.getElementById('baudSelect').value, 10);
+        await port.open({ baudRate });
+        document.getElementById('status').textContent = `Connected (${baudRate} baud)`;
+
+        const decoder = new TextDecoderStream();
+        port.readable.pipeTo(decoder.writable);
+        reader = decoder.readable.getReader();
+
+        let buffer = '';
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += value;
+          const lines = buffer.split('\n');
+          buffer = lines.pop(); // keep incomplete line
+          for (const line of lines) handleLine(line);
+        }
+      } catch (err) {
+        console.error(err);
+        document.getElementById('status').textContent = 'Disconnected';
+      }
+    });
+
+    // Clear trail button
+    document.getElementById('clearBtn').addEventListener('click', () => {
+      trailCoords.length = 0;
+      trail.setLatLngs([]);
+    });
+
+    // Simulate a moving packet for testing without hardware
+    let simSeq = 1, simLat = 42390000, simLon = -72520000, simYaw = 450;
+    document.getElementById('simBtn').addEventListener('click', () => {
+      simLat += 150; simLon += 120; simYaw = (simYaw + 150) % 3600;
+      handleLine(`TEL ${simSeq++} ${simYaw} 12 -5 3 ${simLat} ${simLon} 85 8 1`);
+    });
+  </script>
+</body>
+</html>
